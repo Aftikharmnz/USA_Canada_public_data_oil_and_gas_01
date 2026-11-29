@@ -9,7 +9,10 @@ through results or exception messages.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
+import logging
+import math
 import os
 import time
 from collections.abc import Callable, Mapping, MutableMapping
@@ -22,6 +25,8 @@ from urllib.request import Request, urlopen
 
 EIA_API_ORIGIN = "https://api.eia.gov"
 _RETRYABLE_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+_SLOW_RESPONSE_STATUSES = frozenset({408, 500, 502, 503, 504})
+_LOGGER = logging.getLogger(__name__)
 
 
 class EIAClientError(RuntimeError):
@@ -37,7 +42,11 @@ class EIAResponseError(EIAClientError):
 
 
 class EIATransportError(EIAClientError):
-    pass
+    def __init__(self, message: str, *, reason: str = "network") -> None:
+        super().__init__(message)
+        self.reason = reason if reason in {
+            "network", "timeout", "connection", "incomplete response"
+        } else "network"
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,10 +100,11 @@ class RetryPolicy:
     maximum_retry_after_seconds: float = 120.0
 
     def __post_init__(self) -> None:
-        if any(delay < 0 for delay in self.delays_seconds):
-            raise ValueError("Retry delays cannot be negative")
-        if self.maximum_retry_after_seconds < 0:
-            raise ValueError("Retry-After cap cannot be negative")
+        if any(not math.isfinite(delay) or delay < 0 for delay in self.delays_seconds):
+            raise ValueError("Retry delays must be finite and nonnegative")
+        if (not math.isfinite(self.maximum_retry_after_seconds)
+                or self.maximum_retry_after_seconds < 0):
+            raise ValueError("Retry-After cap must be finite and nonnegative")
 
     @property
     def maximum_attempts(self) -> int:
@@ -135,16 +145,37 @@ def redact_url(url: str) -> str:
 def _stdlib_transport(url: str, timeout_seconds: float) -> HTTPResponse:
     request = Request(url, headers={"Accept": "application/json", "User-Agent": "energy-dashboard/0.2"})
     try:
-        with urlopen(request, timeout=timeout_seconds) as response:  # noqa: S310 - fixed EIA origin
-            return HTTPResponse(
-                status=response.status,
-                headers=dict(response.headers.items()),
-                body=response.read(),
-            )
-    except HTTPError as error:
-        return HTTPResponse(error.code, dict(error.headers.items()), error.read())
-    except (URLError, TimeoutError, OSError) as error:
-        raise EIATransportError("EIA transport failed; request URL and credentials withheld") from None
+        try:
+            with urlopen(request, timeout=timeout_seconds) as response:  # noqa: S310 - fixed EIA origin
+                return HTTPResponse(
+                    status=response.status,
+                    headers=dict(response.headers.items()),
+                    body=response.read(),
+                )
+        except HTTPError as error:
+            # Error bodies are not used or logged. Reading one can itself stall
+            # or raise IncompleteRead and hide the useful HTTP status.
+            with error:
+                return HTTPResponse(error.code, dict(error.headers.items()), b"")
+    except (URLError, OSError, http.client.HTTPException) as error:
+        reason = _transport_reason(error)
+        raise EIATransportError(
+            f"EIA transport failed ({reason}); request URL and credentials withheld",
+            reason=reason,
+        ) from None
+
+
+def _transport_reason(error: BaseException) -> str:
+    cause = error.reason if isinstance(error, URLError) else error
+    if isinstance(cause, TimeoutError):
+        return "timeout"
+    if isinstance(cause, http.client.HTTPException):
+        return "incomplete response"
+    if isinstance(cause, ConnectionError):
+        return "connection"
+    if isinstance(error, EIATransportError):
+        return error.reason
+    return "network"
 
 
 class EIAClient:
@@ -161,8 +192,8 @@ class EIAClient:
     ) -> None:
         if not 1 <= page_size <= 5000:
             raise ValueError("EIA page_size must be in [1, 5000]")
-        if timeout_seconds <= 0:
-            raise ValueError("EIA timeout must be positive")
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("EIA timeout must be finite and positive")
         self._environment = os.environ if environment is None else environment
         self._api_key_environment_variable = api_key_environment_variable
         self._transport = transport or _stdlib_transport
@@ -182,8 +213,12 @@ class EIAClient:
         offset = 0
         request_count = 0
         expected_total: int | None = None
+        page_size = self._page_size
+        page_timeout = self._timeout_seconds
         while expected_total is None or offset < expected_total:
-            payload, attempts = self._request_page(spec, api_key, offset)
+            payload, attempts, page_size, page_timeout = self._request_page(
+                spec, api_key, offset, page_size, page_timeout,
+            )
             request_count += attempts
             response = payload.get("response")
             if not isinstance(response, Mapping):
@@ -230,18 +265,29 @@ class EIAClient:
         return tuple(str(row[field]) for field in spec.identity_fields)
 
     def _request_page(
-        self, spec: EIAQuerySpec, api_key: str, offset: int
-    ) -> tuple[Mapping[str, Any], int]:
-        url = self._build_url(spec, api_key, offset)
+        self, spec: EIAQuerySpec, api_key: str, offset: int,
+        page_size: int, minimum_timeout: float,
+    ) -> tuple[Mapping[str, Any], int, int, float]:
         for attempt in range(self._retry_policy.maximum_attempts):
+            timeout = max(minimum_timeout, self._timeout_seconds * min(attempt + 1, 3))
+            url = self._build_url(spec, api_key, offset, page_size)
             try:
-                response = self._transport(url, self._timeout_seconds)
-            except (EIATransportError, URLError, TimeoutError, OSError):
+                response = self._transport(url, timeout)
+            except (EIATransportError, URLError, OSError, http.client.HTTPException) as error:
+                reason = _transport_reason(error)
                 if attempt == self._retry_policy.maximum_attempts - 1:
                     raise EIATransportError(
-                        f"EIA request failed after bounded retries for {spec.route}; credentials withheld"
+                        f"EIA request failed after bounded retries for {spec.route} "
+                        f"(offset={offset}, length={page_size}, attempts={attempt + 1}, "
+                        f"last failure={reason}); credentials withheld",
+                        reason=reason,
                     ) from None
-                self._sleeper(self._retry_policy.delays_seconds[attempt])
+                page_size = min(page_size, max(250, page_size // 4))
+                self._wait_to_retry(
+                    spec, offset, attempt, page_size, reason,
+                    self._retry_policy.delays_seconds[attempt],
+                    max(timeout, self._timeout_seconds * min(attempt + 2, 3)),
+                )
                 continue
             if response.status == 200:
                 try:
@@ -250,7 +296,7 @@ class EIAClient:
                     raise EIAResponseError(f"EIA returned invalid JSON for {spec.route}") from None
                 if not isinstance(payload, Mapping):
                     raise EIAResponseError(f"EIA returned a non-object payload for {spec.route}")
-                return payload, attempt + 1
+                return payload, attempt + 1, page_size, timeout
             if response.status in {401, 403}:
                 raise EIACredentialError(
                     f"EIA rejected authentication for {spec.route}; credential value withheld"
@@ -259,23 +305,45 @@ class EIAClient:
                 raise EIAResponseError(f"EIA returned HTTP {response.status} for {spec.route}")
             if attempt == self._retry_policy.maximum_attempts - 1:
                 raise EIAResponseError(
-                    f"EIA returned HTTP {response.status} after bounded retries for {spec.route}"
+                    f"EIA returned HTTP {response.status} after bounded retries for {spec.route} "
+                    f"(offset={offset}, length={page_size}, attempts={attempt + 1})"
                 )
+            if response.status in _SLOW_RESPONSE_STATUSES:
+                page_size = min(page_size, max(250, page_size // 4))
             delay = self._retry_delay(response.headers, attempt)
-            self._sleeper(delay)
+            self._wait_to_retry(
+                spec, offset, attempt, page_size, f"HTTP {response.status}", delay,
+                max(timeout, self._timeout_seconds * min(attempt + 2, 3)),
+            )
         raise AssertionError("unreachable")
+
+    def _wait_to_retry(
+        self, spec: EIAQuerySpec, offset: int, attempt: int,
+        page_size: int, reason: str, delay: float, timeout: float,
+    ) -> None:
+        # Only the reviewed route and bounded numeric settings are logged.
+        # Exception objects, response bodies, facets and request URLs may contain credentials.
+        _LOGGER.warning(
+            "EIA retry for %s (offset=%d): %s; attempt %d/%d in %gs "
+            "with length=%d and timeout=%gs",
+            spec.route, offset, reason, attempt + 2, self._retry_policy.maximum_attempts,
+            delay, page_size, timeout,
+        )
+        self._sleeper(delay)
 
     def _retry_delay(self, headers: Mapping[str, str], attempt: int) -> float:
         lowered: MutableMapping[str, str] = {str(key).lower(): str(value) for key, value in headers.items()}
         retry_after = lowered.get("retry-after")
         if retry_after is not None:
             try:
-                return min(max(float(retry_after), 0.0), self._retry_policy.maximum_retry_after_seconds)
+                seconds = float(retry_after)
+                if math.isfinite(seconds):
+                    return min(max(seconds, 0.0), self._retry_policy.maximum_retry_after_seconds)
             except ValueError:
                 pass
         return self._retry_policy.delays_seconds[attempt]
 
-    def _build_url(self, spec: EIAQuerySpec, api_key: str, offset: int) -> str:
+    def _build_url(self, spec: EIAQuerySpec, api_key: str, offset: int, page_size: int) -> str:
         parameters: list[tuple[str, str]] = [("api_key", api_key), ("frequency", spec.frequency)]
         parameters.extend((f"data[{index}]", field) for index, field in enumerate(spec.data_fields))
         for facet_name, facet_values in sorted(spec.facets):
@@ -290,5 +358,5 @@ class EIAClient:
             parameters.append((f"sort[{index}][column]", order.column))
             parameters.append((f"sort[{index}][direction]", order.direction))
         parameters.extend(sorted(spec.extra_parameters))
-        parameters.extend((("offset", str(offset)), ("length", str(self._page_size))))
+        parameters.extend((("offset", str(offset)), ("length", str(page_size))))
         return f"{EIA_API_ORIGIN}{spec.route}?{urlencode(parameters)}"
