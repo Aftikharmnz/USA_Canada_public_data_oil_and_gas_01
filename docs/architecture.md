@@ -145,7 +145,7 @@ For a custom selection, the browser fetches each component asset/forecast in par
 
 - Scheduled runs are polling opportunities, not proof that a release occurred.
 - The pipeline confirms that the expected source period advanced before declaring success.
-- The EIA client uses a bounded initial request plus 10-, 30-, and 90-second retry delays and honors numeric `Retry-After` up to 120 seconds; later workflow runs provide another recovery path.
+- The EIA client uses a bounded initial request plus 10-, 30-, and 90-second retry delays and honors finite numeric `Retry-After` up to 120 seconds. Default request timeouts grow from 30 to 60 to 90 seconds; interrupted/slow requests reduce page length with complete-pagination checks unchanged. Successful retry settings carry forward within the same query. Credential-safe diagnostics distinguish timeouts, connections, incomplete reads and HTTP failures; later workflow runs provide another recovery path.
 - The scheduler includes non-round Wednesday/Thursday release-window polls and a weekday 13:37 Eastern safety/revision poll.
 - The credential-free Canada scheduler polls at two non-round times each weekday, giving each source a later polling opportunity without a long-sleeping job.
 - Both provider clients use bounded retry attempts; unchanged Canada values/status/freshness evidence produce a no-op, while any failed validation preserves the Canada last-known-good generation.

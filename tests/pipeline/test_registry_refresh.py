@@ -14,7 +14,7 @@ from unittest.mock import patch
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "pipeline"))
 
-from energy_dashboard.eia import EIAFetchResult, EIAQuerySpec
+from energy_dashboard.eia import EIAClient, EIAFetchResult, EIAQuerySpec, EIATransportError, HTTPResponse, RetryPolicy
 from energy_dashboard.contracts import ObservationStatus
 from energy_dashboard.promotion import (
     promote_current_public_generation,
@@ -693,6 +693,46 @@ class RefreshRunnerTests(unittest.TestCase):
                 store, run_id="run-002", generated_at=datetime(2026, 7, 20, tzinfo=UTC),
             )
         self.assertEqual(store.current_run_id(), "run-001")
+
+    def test_exhausted_eia_page_retries_preserve_canonical_and_public_generation(self) -> None:
+        directory = self.store_directory()
+        store = SnapshotStore(directory)
+        baseline = run_eia_refresh(
+            (self.crude,), self.geographies,
+            {"EIA_API_KEY": FakeFetcher(self.crude.route, self.history())},
+            store, run_id="last-good", generated_at=NOW,
+        )
+        destination = directory / "published"
+        promote_current_public_generation(store, destination)
+        manifest_before = (destination / "manifest.json").read_bytes()
+        canonical_before = store.load_current()
+        calls = []
+        sleeps = []
+
+        def transport(url, timeout):
+            calls.append(timeout)
+            if len(calls) == 1:
+                return HTTPResponse(200, {}, json.dumps({
+                    "response": {"total": "2", "data": [monthly_record("2026-04", "404")]}
+                }).encode())
+            raise TimeoutError("fixture transport details")
+
+        client = EIAClient(
+            environment={"EIA_API_KEY": "fixture-key"}, transport=transport,
+            sleeper=sleeps.append, retry_policy=RetryPolicy((0, 0, 0)),
+        )
+        with self.assertRaises(EIATransportError):
+            run_eia_refresh(
+                (self.crude,), self.geographies, {"EIA_API_KEY": client}, store,
+                run_id="failed-candidate", generated_at=datetime(2026, 7, 20, tzinfo=UTC),
+            )
+        self.assertEqual(calls, [30, 30, 60, 90, 90])
+        self.assertEqual(len(sleeps), 3)
+        self.assertEqual(store.current_run_id(), baseline.run_id)
+        self.assertEqual(store.load_current(), canonical_before)
+        self.assertEqual((destination / "manifest.json").read_bytes(), manifest_before)
+        self.assertFalse((store.generations / "failed-candidate").exists())
+        verify_public_generation(destination, expected_run_id="last-good")
 
     def test_failed_public_semantic_validation_keeps_current_generation(self) -> None:
         directory = self.store_directory()
